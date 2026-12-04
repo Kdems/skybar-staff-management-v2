@@ -554,6 +554,20 @@ function xlsxBlob(headers,rows,customParts=null){
 }
 
 const ROSTER_SECTIONS=['MANAGEMENT','BARTENDER','HOSTESS','CASHIER / FLOOR SERVICE','UNASSIGNED'];
+function rosterPositionRank(position){
+ const title=String(position||'').trim().toUpperCase().replace(/\s+/g,' ');
+ if(/\b(?:ASSISTANT MANAGER|ASM)\b/.test(title))return 1;
+ if(/\bMANAGER\b/.test(title))return 0;
+ if(/\bTEAM LEADER\b/.test(title))return 2;
+ if(/\bSERVICE LEADER\b/.test(title))return 3;
+ if(/\bSERVICE ASSOCIATE\b/.test(title))return 4;
+ return 5;
+}
+function rosterStaffCompare(a,b){
+ return rosterPositionRank(a.position)-rosterPositionRank(b.position)
+  ||String(a.name||'').localeCompare(String(b.name||''),'en',{sensitivity:'base'})
+  ||String(a.employeeId||a.employee_id||'').localeCompare(String(b.employeeId||b.employee_id||''));
+}
 function rosterDefaultGroup(p){
  const role=String(p.position||'').toUpperCase();
  if(/\b(ASM|MANAGER|MANAGEMENT)\b/.test(role))return 'MANAGEMENT';
@@ -639,7 +653,7 @@ function rosterWorkbookBlob(model){
  let n=0;
  const colorFor=code=>!code?3:code.startsWith('AL')?5:code.startsWith('PH')?6:code.startsWith('EL')?7:9;
  for(const g of ROSTER_SECTIONS){
-  const members=staff.filter(p=>p.group===g);
+  const members=staff.filter(p=>p.group===g).sort(rosterStaffCompare);
   if(!members.length&&g==='UNASSIGNED')continue;
   if(g!=='MANAGEMENT'){
    const rr=row([cell(g,2),...blanks(dates.length+3,2)]);
