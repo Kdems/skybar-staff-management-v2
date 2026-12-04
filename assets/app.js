@@ -329,7 +329,7 @@ function reports(){
  ];
  return '<div class="hero"><div><span class="eyebrow">ADMIN REPORTING</span><h2>Reports & Audit</h2>'+
   '<p>Download native Excel XLSX reports for operational reconciliation and management review. All data is requested securely from the server.</p></div></div>'+
-  '<div class="card" style="margin-bottom:16px"><div class="section-bar"><div><h2>Blank Roster Generator</h2><p>Choose a date range, arrange sections and download an editable roster with approved leave only.</p></div><button class="primary-btn" id="rosterExportBtn">Generate Roster</button></div></div>'+
+  '<div class="card" style="margin-bottom:16px"><div class="section-bar"><div><h2>Blank Roster Generator</h2><p>Generate an editable roster with approved leave using shared saved staff sections.</p></div><div class="staff-actions"><button class="ghost-btn" id="rosterMappingBtn">Manage Roster Mapping</button><button class="primary-btn" id="rosterExportBtn">Generate Roster</button></div></div></div>'+
   '<div class="grid grid-3">'+items.map(([id,label,desc])=>
    '<div class="card"><h3>'+esc(label)+'</h3><p class="muted">'+esc(desc)+'</p>'+
    '<button class="primary-btn" data-admin-report="'+id+'">Export Excel</button></div>').join('')+'</div>'+
@@ -698,23 +698,47 @@ function rosterWorkbookBlob(model){
  const workbook=head+'<workbook xmlns="'+main+'" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets><sheet name="Skybar Roster" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">\'Skybar Roster\'!$A$1:$'+last+'$'+maxRow+'</definedName></definedNames><calcPr calcMode="auto" fullCalcOnLoad="1"/></workbook>';
  return xlsxBlob(['Roster'],[],{'xl/worksheets/sheet1.xml':sheet,'xl/styles.xml':styles,'xl/workbook.xml':workbook});
 }
+async function fetchRosterPeople(){
+ const result=await call('getRosterStaff');
+ if(!Array.isArray(result?.people))throw Error('Invalid roster staff data');
+ return result.people;
+}
+async function openRosterMapping(){
+ if(state.preview||state.user?.role!=='ADMIN')return toast('Admin only',true);
+ try{
+  const people=(await fetchRosterPeople()).sort(rosterStaffCompare);
+  if(!people.length)throw Error('No active operational staff found');
+  const html='<p class="muted">Save each staff member’s operational section once. Both admins use the same saved mapping on every device. Edit only when someone changes section or joins the team.</p>'+
+   '<div style="max-height:440px;overflow:auto;margin-top:12px">'+people.map((p,i)=>{
+    const suggestion=rosterDefaultGroup(p),chosen=p.roster_section||(suggestion==='UNASSIGNED'?'':suggestion);
+    return '<div class="field" style="margin-bottom:8px"><label for="rosterGroup'+i+'">'+esc(p.name)+' · '+esc(p.position)+'</label><select id="rosterGroup'+i+'"><option value="">Select section</option>'+ROSTER_SECTIONS.map(g=>'<option value="'+esc(g)+'" '+(g===chosen?'selected':'')+'>'+esc(g)+'</option>').join('')+'</select></div>';
+   }).join('')+'</div>';
+  customForm('Manage Roster Mapping',html,'Save Mapping',async()=>{
+   const changes=people.map((p,i)=>({staffId:p.id,section:$('rosterGroup'+i).value,expected:p.roster_section??null}));
+   if(changes.some(p=>!ROSTER_SECTIONS.includes(p.section)))throw Error('Select a section for every staff member');
+   const pending=changes.filter(p=>p.section!==p.expected);
+   if(pending.length)await call('saveRosterSections',{changes:pending});
+   closeModal();toast('Roster mapping saved');
+  });
+ }catch(e){toast(e.message,true)}
+}
 function openRosterGenerator(){
  if(state.preview||state.user?.role!=='ADMIN')return toast('Admin only',true);
  const today=myDate(),day=new Date(today+'T00:00:00Z').getUTCDay(),start=rosterIsoAdd(today,-((day+6)%7));
- const people=(state.overview?.employees||[]).filter(p=>p.active&&p.employee_id!=='ADMIN001');
- const saved=state.rosterGroups||{};
- const html='<p class="muted">Generate an editable roster using the current active employees and approved leave. Shifts, events, booking PAX and part-time entries remain blank. Maximum 42 days.</p>'+
+ const html='<p class="muted">Select your roster period. Saved staff sections and approved leave are loaded from the system when you download. Shifts remain blank.</p>'+
  '<div class="form-grid"><div class="field"><label for="rosterStart">Start date</label><input type="date" id="rosterStart" value="'+start+'"></div><div class="field"><label for="rosterEnd">End date</label><input type="date" id="rosterEnd" value="'+rosterIsoAdd(start,27)+'"></div></div>'+
- '<div class="soft-note">Assign sections below. Job titles alone cannot distinguish every Bartender, Hostess and Floor Service team member. Section selections apply to this login session only.</div>'+
- '<div style="max-height:300px;overflow:auto;margin-top:12px">'+people.map((p,i)=>'<div class="field" style="margin-bottom:8px"><label for="rosterGroup'+i+'">'+esc(p.name)+' · '+esc(p.position)+'</label><select id="rosterGroup'+i+'">'+ROSTER_SECTIONS.map(g=>'<option value="'+esc(g)+'" '+(g===(saved[p.employee_id]||rosterDefaultGroup(p))?'selected':'')+'>'+esc(g)+'</option>').join('')+'</select></div>').join('')+'</div>';
+ '<div class="soft-note">Maximum 42 days. To assign new staff or change a section, use Manage Roster Mapping in Reports &amp; Audit.</div>';
  customForm('Generate Blank Roster',html,'Download Roster',async()=>{
   const from=$('rosterStart').value,to=$('rosterEnd').value;rosterDates(from,to);
-  const groups=Object.fromEntries(people.map((p,i)=>[p.employee_id,$('rosterGroup'+i).value]));
-  const [staffReport,leaveReport]=await Promise.all([call('adminReport',{report:'staff'}),call('adminReport',{report:'leave'})]);
+  const [people,leaveReport]=await Promise.all([fetchRosterPeople(),call('adminReport',{report:'leave'})]);
+  if(!people.length)throw Error('No active operational staff found');
+  if(people.some(p=>!ROSTER_SECTIONS.includes(p.roster_section)))throw Error('Some staff have no saved section. Close this dialog and use Manage Roster Mapping first.');
+  const groups=Object.fromEntries(people.map(p=>[p.employee_id,p.roster_section]));
+  const staffReport={columns:['Employee ID','Name','Position','Role','Active'],rows:people.map(p=>[p.employee_id,p.name,p.position,p.role,'YES'])};
   const model=rosterModel(from,to,staffReport,leaveReport,groups);
   const blob=rosterWorkbookBlob(model),url=URL.createObjectURL(blob);
   const el=document.createElement('a');el.href=url;el.download='Skybar_Roster_'+from+'_to_'+to+'.xlsx';document.body.append(el);el.click();el.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
-  state.rosterGroups=groups;closeModal();toast('Roster downloaded: '+model.staff.length+' staff, '+model.codes.size+' approved leave dates');
+  closeModal();toast('Roster downloaded: '+model.staff.length+' staff, '+model.codes.size+' approved leave dates');
  });
 }
 
@@ -914,6 +938,7 @@ document.querySelectorAll('[data-toggle-ph]').forEach(x=>x.onclick=()=>togglePH(
 document.querySelectorAll('[data-edit-leave-type]').forEach(x=>x.onclick=()=>editLeaveType(x.dataset.editLeaveType));
 document.querySelectorAll('[data-admin-report]').forEach(el=>el.onclick=()=>exportAdminReport(el.dataset.adminReport));
 $('rosterExportBtn')?.addEventListener('click',openRosterGenerator);
+$('rosterMappingBtn')?.addEventListener('click',openRosterMapping);
 $('downloadHrOTBtn')?.addEventListener('click',downloadHrOtForCycle);
 $('exportOTBtn')?.addEventListener('click',exportOT);
 document.querySelectorAll('[data-ot-action]').forEach(el=>el.onclick=()=>otStatusAction(el.dataset.otAction,el.dataset.otDecision));
