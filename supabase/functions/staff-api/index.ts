@@ -248,6 +248,16 @@ serve(async req=>{
     if(input.action==="cancelLeave"){
       return json(await rpc("change_leave_status_v2",{p_actor:staff.id,p_request:input.requestId,p_status:"CANCELLED"}),200,origin);
     }
+    if(input.action==="getRosterStaff"){
+      if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
+      const people=await request("staff?active=eq.true&employee_id=neq.ADMIN001&select=id,employee_id,name,position,role,roster_section&order=name.asc,id.asc");
+      return json({people},200,origin);
+    }
+    if(input.action==="saveRosterSections"){
+      if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
+      if(!Array.isArray(input.changes)||input.changes.length>100)throw new ApiError("Invalid roster mapping");
+      return json(await rpc("admin_save_roster_sections_v2",{p_actor:staff.id,p_changes:input.changes}),200,origin);
+    }
     if(input.action==="adminReport"){
       if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
       return json(await adminReportData(String(input.report||"")),200,origin);
