@@ -329,6 +329,7 @@ function reports(){
  ];
  return '<div class="hero"><div><span class="eyebrow">ADMIN REPORTING</span><h2>Reports & Audit</h2>'+
   '<p>Download native Excel XLSX reports for operational reconciliation and management review. All data is requested securely from the server.</p></div></div>'+
+  '<div class="card" style="margin-bottom:16px"><div class="section-bar"><div><h2>Blank Roster Generator</h2><p>Choose a date range, arrange sections and download an editable roster with approved leave only.</p></div><button class="primary-btn" id="rosterExportBtn">Generate Roster</button></div></div>'+
   '<div class="grid grid-3">'+items.map(([id,label,desc])=>
    '<div class="card"><h3>'+esc(label)+'</h3><p class="muted">'+esc(desc)+'</p>'+
    '<button class="primary-btn" data-admin-report="'+id+'">Export Excel</button></div>').join('')+'</div>'+
@@ -501,7 +502,7 @@ function cancelOT(id){
  ]);
 }
 
-function xlsxBlob(headers,rows){
+function xlsxBlob(headers,rows,customParts=null){
  const enc=new TextEncoder(),xml=s=>String(s??'').replace(/[&<>"']/g,v=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[v]));
  const column=n=>{let s='';do{s=String.fromCharCode(65+n%26)+s;n=Math.floor(n/26)-1}while(n>=0);return s};
  const data=[headers,...rows];
@@ -530,6 +531,7 @@ function xlsxBlob(headers,rows){
  ['xl/_rels/workbook.xml.rels',head+'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>'],
  ['xl/worksheets/sheet1.xml',worksheet],['xl/styles.xml',styles]
  ];
+ if(customParts){for(const entry of entries){if(Object.prototype.hasOwnProperty.call(customParts,entry[0]))entry[1]=customParts[entry[0]];}}
  const crcTable=new Uint32Array(256);for(let i=0;i<256;i++){let v=i;for(let k=0;k<8;k++)v=(v&1)?(0xedb88320^(v>>>1)):(v>>>1);crcTable[i]=v>>>0}
  const crc32=b=>{let c=0xffffffff;for(const n of b)c=crcTable[(c^n)&255]^(c>>>8);return(c^0xffffffff)>>>0};
  const u16=(a,v)=>a.push(v&255,(v>>>8)&255),u32=(a,v)=>a.push(v&255,(v>>>8)&255,(v>>>16)&255,(v>>>24)&255);
@@ -550,6 +552,158 @@ function xlsxBlob(headers,rows){
  return new Blob([...chunks,...central,Uint8Array.from(end)],
   {type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'});
 }
+
+const ROSTER_SECTIONS=['MANAGEMENT','BARTENDER','HOSTESS','CASHIER / FLOOR SERVICE','UNASSIGNED'];
+function rosterDefaultGroup(p){
+ const role=String(p.position||'').toUpperCase();
+ if(/\b(ASM|MANAGER|MANAGEMENT)\b/.test(role))return 'MANAGEMENT';
+ if(/BARTENDER|BARMAN|BARMAID/.test(role))return 'BARTENDER';
+ if(/HOSTESS|HOST\b/.test(role))return 'HOSTESS';
+ if(/CASHIER|FLOOR SERVICE|WAITER|WAITRESS/.test(role))return 'CASHIER / FLOOR SERVICE';
+ return 'UNASSIGNED';
+}
+function rosterIsoAdd(day,days){
+ const d=new Date(day+'T00:00:00Z');
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(day)||!Number.isFinite(d.getTime())||d.toISOString().slice(0,10)!==day)throw Error('Invalid roster date');
+ d.setUTCDate(d.getUTCDate()+days);return d.toISOString().slice(0,10);
+}
+function rosterDates(start,end){
+ rosterIsoAdd(start,0);rosterIsoAdd(end,0);
+ if(end<start)throw Error('End date cannot be before start date');
+ const result=[];
+ for(let d=start;d<=end;d=rosterIsoAdd(d,1)){
+  if(result.length>=42)throw Error('Choose a roster period of up to 42 days');
+  result.push(d);
+ }
+ return result;
+}
+function rosterReportObjects(result,required){
+ if(!Array.isArray(result?.columns)||!Array.isArray(result?.rows)||required.some(x=>!result.columns.includes(x)))throw Error('Unexpected report format; refresh and try again');
+ return result.rows.map(row=>Object.fromEntries(result.columns.map((name,i)=>[name,row[i]])));
+}
+function rosterModel(start,end,staffReport,leaveReport,groups){
+ const dates=rosterDates(start,end);
+ const staff=rosterReportObjects(staffReport,['Employee ID','Name','Position','Role','Active']).filter(p=>String(p.Active).toUpperCase()==='YES'&&p['Employee ID']!=='ADMIN001').map(p=>({employeeId:String(p['Employee ID']),name:String(p.Name),position:String(p.Position),group:groups[p['Employee ID']]||rosterDefaultGroup({position:p.Position})}));
+ if(!staff.length)throw Error('No active operational staff found');
+ const ids=new Set(staff.map(p=>p.employeeId));
+ const leave=rosterReportObjects(leaveReport,['Staff ID','Type','Duration','Start','End','Status']);
+ const codes=new Map();
+ for(const l of leave){
+  if(l.Status!=='APPROVED'||!ids.has(String(l['Staff ID'])))continue;
+  if(!['AL','PH','EL','OFF'].includes(l.Type))throw Error('Unsupported approved leave type: '+l.Type);
+  const from=String(l.Start),to=String(l.End);
+  if(to<start||from>end)continue;
+  rosterIsoAdd(from,0);rosterIsoAdd(to,0);
+  if(to<from)throw Error('Invalid approved leave date range');
+  const duration=String(l.Duration);
+  if(!['FULL','HALF_AM','HALF_PM'].includes(duration))throw Error('Unsupported approved leave duration: '+duration);
+  const code=(l.Type==='OFF'?'X':l.Type)+(duration==='FULL'?'':duration==='HALF_AM'?' AM':' PM');
+  for(const date of dates){
+   if(date<from||date>to)continue;
+   const key=String(l['Staff ID'])+'|'+date;
+   if(codes.has(key))throw Error('Overlapping approved leave for '+l['Staff ID']+' on '+date+'; review before exporting');
+   codes.set(key,code);
+  }
+ }
+ return {dates,staff,codes};
+}
+function rosterWorkbookBlob(model){
+ const {dates,staff,codes}=model;
+ const xml=s=>String(s??'').replace(/[\x00-\x08\x0b\x0c\x0e-\x1f]/g,'').replace(/[&<>"']/g,v=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[v]));
+ const col=n=>{let x='';do{x=String.fromCharCode(65+n%26)+x;n=Math.floor(n/26)-1}while(n>=0);return x};
+ const last=col(dates.length+3),main='http://schemas.openxmlformats.org/spreadsheetml/2006/main',head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+ const rows=[],merges=[],staffRows=[],partRows=[];let rowNo=0;
+ const cell=(v,style=0)=>({v,style});
+ const formula=(f,style=8)=>({f,style});
+ const blanks=(n,style=3)=>Array.from({length:n},()=>cell('',style));
+ function row(cells,height=20){
+  rowNo++;
+  const data=cells.map((raw,i)=>{
+   const a=raw&&typeof raw==='object'?raw:cell(raw),ref=col(i)+rowNo,attr=' r="'+ref+'" s="'+a.style+'"';
+   if(a.f)return '<c'+attr+'><f>'+xml(a.f)+'</f></c>';
+   if(typeof a.v==='number'&&Number.isFinite(a.v))return '<c'+attr+'><v>'+a.v+'</v></c>';
+   if(a.v===''||a.v==null)return '<c'+attr+'/>';
+   return '<c'+attr+' t="inlineStr"><is><t xml:space="preserve">'+xml(a.v)+'</t></is></c>';
+  }).join('');
+  rows.push('<row r="'+rowNo+'" ht="'+height+'" customHeight="1">'+data+'</row>');
+  return rowNo;
+ }
+ row([cell('SKYBAR',1),...blanks(dates.length+3,1)],35);merges.push('A1:'+last+'1');
+ row([cell('ROSTER | '+dates[0]+' — '+dates.at(-1),2),...blanks(dates.length+3,2)],23);merges.push('A2:'+last+'2');
+ row([cell('',0),cell('',0),cell('',0),cell('Event',2),...blanks(dates.length)]);
+ row([cell('',0),cell('',0),cell('',0),cell('Booking (PAX)',2),...blanks(dates.length)]);
+ const weekdays=['SUN','MON','TUE','WED','THU','FRI','SAT'];
+ row(['NO','EMP NO','NAME','POSITION'].map(v=>cell(v,2)).concat(dates.map(d=>cell(weekdays[new Date(d+'T00:00:00Z').getUTCDay()],2))));
+ row(blanks(4,2).concat(dates.map(d=>cell((Date.parse(d+'T00:00:00Z')-Date.UTC(1899,11,30))/86400000,4))));
+ ['A','B','C','D'].forEach(c=>merges.push(c+'5:'+c+'6'));
+ let n=0;
+ const colorFor=code=>!code?3:code.startsWith('AL')?5:code.startsWith('PH')?6:code.startsWith('EL')?7:9;
+ for(const g of ROSTER_SECTIONS){
+  const members=staff.filter(p=>p.group===g);
+  if(!members.length&&g==='UNASSIGNED')continue;
+  if(g!=='MANAGEMENT'){
+   const rr=row([cell(g,2),...blanks(dates.length+3,2)]);
+   merges.push('A'+rr+':D'+rr);
+  }
+  for(const p of members){
+   const dayCells=dates.map(d=>{const v=codes.get(p.employeeId+'|'+d)||'';return cell(v,colorFor(v))});
+   staffRows.push(row([cell(++n,3),cell(p.employeeId,3),cell(p.name,10),cell(p.position,10),...dayCells]));
+  }
+ }
+ for(let i=0;i<2;i++){const rr=row([cell('PART-TIME',2),...blanks(3,2),...blanks(dates.length)]);merges.push('A'+rr+':D'+rr);partRows.push(rr)}
+ const ranges=(c,rr)=>rr.map(r=>c+r);
+ const sumCount=(refs,patterns)=>refs.length?'SUM('+refs.flatMap(ref=>patterns.map(p=>'COUNTIF('+ref+',"'+p+'")')).join(',')+')':'0';
+ const allRows=[...staffRows,...partRows];
+ const leavePatterns=['AL','AL AM','AL PM','PH','PH AM','PH PM','EL','EL AM','EL PM','X','X AM','X PM','OFF','OFF AM','OFF PM'];
+ function summary(label,fn){
+  return row([cell('',0),cell('',0),cell('',0),cell(label,8),...dates.map((_,i)=>formula(fn(col(i+4))))]);
+ }
+ const leaveRow=summary('OFFDAY / LEAVE / PH',c=>sumCount(ranges(c,allRows),leavePatterns));
+ const filledRow=summary('SHIFT FILLED',c=>'COUNTA('+ranges(c,allRows).join(',')+')-'+c+leaveRow);
+ summary('BLANK STAFF SHIFTS',c=>staffRows.length+'-COUNTA('+ranges(c,staffRows).join(',')+')');
+ summary('TOTAL STAFF / PART-TIME FILLED',c=>c+leaveRow+'+'+c+filledRow);
+ row([cell('Leave codes: AL / PH / EL | X = OFF | AM/PM = half day. Empty cells are unassigned shifts.',2),...blanks(dates.length+3,2)],22);
+ merges.push('A'+rowNo+':'+last+rowNo);
+ const maxRow=rowNo;
+ const sheet=head+'<worksheet xmlns="'+main+'"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><dimension ref="A1:'+last+maxRow+'"/>'+
+ '<sheetViews><sheetView workbookViewId="0" showGridLines="0"><pane xSplit="4" ySplit="6" topLeftCell="E7" activePane="bottomRight" state="frozen"/></sheetView></sheetViews>'+
+ '<cols><col min="1" max="1" width="5.2" customWidth="1"/><col min="2" max="2" width="14" customWidth="1"/><col min="3" max="3" width="21.3" customWidth="1"/><col min="4" max="4" width="30" customWidth="1"/><col min="5" max="'+(dates.length+4)+'" width="11" customWidth="1"/></cols>'+
+ '<sheetData>'+rows.join('')+'</sheetData><mergeCells count="'+merges.length+'">'+merges.map(ref=>'<mergeCell ref="'+ref+'"/>').join('')+'</mergeCells>'+
+ '<pageMargins left="0.2" right="0.2" top="0.3" bottom="0.3" header="0.1" footer="0.1"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="1"/></worksheet>';
+ const colors=['FFD0F0F0','FFFFE699','FFC6E0B4','FFF4CCCC','FFD9D9D9'];
+ const fill=rgb=>'<fill><patternFill patternType="solid"><fgColor rgb="'+rgb+'"/><bgColor indexed="64"/></patternFill></fill>';
+ const xf=(font,fillId,border,align,num=0)=>'<xf numFmtId="'+num+'" fontId="'+font+'" fillId="'+fillId+'" borderId="'+border+'" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"'+(num?' applyNumberFormat="1"':'')+'><alignment horizontal="'+align+'" vertical="center" wrapText="1"/></xf>';
+ const font=(size,bold=false)=>'<font>'+(bold?'<b/>':'')+'<sz val="'+size+'"/><name val="Arial"/></font>';
+ const xfs=[xf(0,0,0,'left'),xf(2,0,0,'center'),xf(1,2,1,'center'),xf(0,0,1,'center'),xf(1,2,1,'center',164),xf(1,3,1,'center'),xf(1,4,1,'center'),xf(1,5,1,'center'),xf(1,0,1,'center'),xf(1,6,1,'center'),xf(0,0,1,'left')];
+ const edge=t=>'<'+t+' style="thin"><color rgb="FF808080"/></'+t+'>';
+ const styles=head+'<styleSheet xmlns="'+main+'"><numFmts count="1"><numFmt numFmtId="164" formatCode="dd mmm"/></numFmts>'+
+ '<fonts count="3">'+font(11)+font(11,true)+font(26,true)+'</fonts>'+
+ '<fills count="7"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>'+colors.map(fill).join('')+'</fills>'+
+ '<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border>'+['left','right','top','bottom'].map(edge).join('')+'<diagonal/></border></borders>'+
+ '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="'+xfs.length+'">'+xfs.join('')+'</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>';
+ const workbook=head+'<workbook xmlns="'+main+'" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets><sheet name="Skybar Roster" sheetId="1" r:id="rId1"/></sheets><definedNames><definedName name="_xlnm.Print_Area" localSheetId="0">\'Skybar Roster\'!$A$1:$'+last+'$'+maxRow+'</definedName></definedNames><calcPr calcMode="auto" fullCalcOnLoad="1"/></workbook>';
+ return xlsxBlob(['Roster'],[],{'xl/worksheets/sheet1.xml':sheet,'xl/styles.xml':styles,'xl/workbook.xml':workbook});
+}
+function openRosterGenerator(){
+ if(state.preview||state.user?.role!=='ADMIN')return toast('Admin only',true);
+ const today=myDate(),day=new Date(today+'T00:00:00Z').getUTCDay(),start=rosterIsoAdd(today,-((day+6)%7));
+ const people=(state.overview?.employees||[]).filter(p=>p.active&&p.employee_id!=='ADMIN001');
+ const saved=state.rosterGroups||{};
+ const html='<p class="muted">Generate an editable roster using the current active employees and approved leave. Shifts, events, booking PAX and part-time entries remain blank. Maximum 42 days.</p>'+
+ '<div class="form-grid"><div class="field"><label for="rosterStart">Start date</label><input type="date" id="rosterStart" value="'+start+'"></div><div class="field"><label for="rosterEnd">End date</label><input type="date" id="rosterEnd" value="'+rosterIsoAdd(start,27)+'"></div></div>'+
+ '<div class="soft-note">Assign sections below. Job titles alone cannot distinguish every Bartender, Hostess and Floor Service team member. Section selections apply to this login session only.</div>'+
+ '<div style="max-height:300px;overflow:auto;margin-top:12px">'+people.map((p,i)=>'<div class="field" style="margin-bottom:8px"><label for="rosterGroup'+i+'">'+esc(p.name)+' · '+esc(p.position)+'</label><select id="rosterGroup'+i+'">'+ROSTER_SECTIONS.map(g=>'<option value="'+esc(g)+'" '+(g===(saved[p.employee_id]||rosterDefaultGroup(p))?'selected':'')+'>'+esc(g)+'</option>').join('')+'</select></div>').join('')+'</div>';
+ customForm('Generate Blank Roster',html,'Download Roster',async()=>{
+  const from=$('rosterStart').value,to=$('rosterEnd').value;rosterDates(from,to);
+  const groups=Object.fromEntries(people.map((p,i)=>[p.employee_id,$('rosterGroup'+i).value]));
+  const [staffReport,leaveReport]=await Promise.all([call('adminReport',{report:'staff'}),call('adminReport',{report:'leave'})]);
+  const model=rosterModel(from,to,staffReport,leaveReport,groups);
+  const blob=rosterWorkbookBlob(model),url=URL.createObjectURL(blob);
+  const el=document.createElement('a');el.href=url;el.download='Skybar_Roster_'+from+'_to_'+to+'.xlsx';document.body.append(el);el.click();el.remove();setTimeout(()=>URL.revokeObjectURL(url),5000);
+  state.rosterGroups=groups;closeModal();toast('Roster downloaded: '+model.staff.length+' staff, '+model.codes.size+' approved leave dates');
+ });
+}
+
 function downloadTableXlsx(filename,headers,rows){
  const blob=xlsxBlob(headers,rows),url=URL.createObjectURL(blob);
  const el=document.createElement('a');el.href=url;el.download=filename;document.body.append(el);el.click();el.remove();
@@ -745,6 +899,7 @@ document.querySelectorAll('[data-edit-ph]').forEach(x=>x.onclick=()=>editPH(x.da
 document.querySelectorAll('[data-toggle-ph]').forEach(x=>x.onclick=()=>togglePH(x.dataset.togglePh));
 document.querySelectorAll('[data-edit-leave-type]').forEach(x=>x.onclick=()=>editLeaveType(x.dataset.editLeaveType));
 document.querySelectorAll('[data-admin-report]').forEach(el=>el.onclick=()=>exportAdminReport(el.dataset.adminReport));
+$('rosterExportBtn')?.addEventListener('click',openRosterGenerator);
 $('downloadHrOTBtn')?.addEventListener('click',downloadHrOtForCycle);
 $('exportOTBtn')?.addEventListener('click',exportOT);
 document.querySelectorAll('[data-ot-action]').forEach(el=>el.onclick=()=>otStatusAction(el.dataset.otAction,el.dataset.otDecision));
