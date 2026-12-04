@@ -87,13 +87,14 @@ function localDate(){
 async function bootstrap(staff:Staff){
   const prefix=localDate().slice(0,7);
   const year=Number(prefix.slice(0,4));
-  const [als,credits,requests,days,ots,approvers]=await Promise.all([
+  const [als,credits,requests,days,ots,approvers,blackoutDates]=await Promise.all([
     request("al_balances?staff_id=eq."+staff.id+"&source_year=eq."+year+"&select=entitlement,carry_forward,adjustment"),
     request("ph_credits?staff_id=eq."+staff.id+"&active=eq.true&select=id,units,release_mode,holiday_date,expires_on,source_year"),
     request("leave_requests?staff_id=eq."+staff.id+"&select=id,leave_type,duration,start_date,end_date,units,status,reason,request_code,admin_note&order=submitted_at.desc&limit=150"),
     request("leave_days?leave_date=gte."+prefix+"-01&leave_date=lt."+nextMonth(prefix)+"-01&status=in.(PENDING,APPROVED)&select=leave_date,status,staff_id"),
     request("overtime_requests?staff_id=eq."+staff.id+"&select=id,ot_date,shift_start,shift_end,total_shift_minutes,ot_minutes,claim_type,reason,instructed_by,status,admin_note,decided_at,created_at&order=created_at.desc&limit=150"),
-    request("staff?active=eq.true&ot_approver=eq.true&select=id,employee_id,name,position")
+    request("staff?active=eq.true&ot_approver=eq.true&select=id,employee_id,name,position"),
+    request("leave_blackout_dates?active=eq.true&blackout_date=gte."+prefix+"-01&blackout_date=lt."+nextMonth(prefix)+"-01&select=blackout_date,reason&order=blackout_date.asc")
   ]);
   // AL uses the selected calendar year's allocation only, including its explicit carry-forward.
   const alGranted=als.reduce((n:number,r:any)=>n+Number(r.entitlement)+Number(r.carry_forward)+Number(r.adjustment),0);
@@ -150,7 +151,7 @@ async function bootstrap(staff:Staff){
   }
   return {user:staff,data:{
     balances:{al:Math.max(0,alGranted-alUsed),ph,locked},
-    calendar:byDate,requests,ot:ots,approvers:approvers.map((a:any)=>({employee_id:a.id,name:a.name})),
+    calendar:byDate,blackoutDates,requests,ot:ots,approvers:approvers.map((a:any)=>({employee_id:a.id,name:a.name})),
     ...admin
   }};
 }
@@ -247,6 +248,21 @@ serve(async req=>{
     }
     if(input.action==="cancelLeave"){
       return json(await rpc("change_leave_status_v2",{p_actor:staff.id,p_request:input.requestId,p_status:"CANCELLED"}),200,origin);
+    }
+    if(input.action==="getBlackoutDates"){
+      if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
+      const dates:any[]=[];
+      for(let offset=0;;offset+=500){
+        const page=await request("leave_blackout_dates?active=eq.true&blackout_date=gte."+localDate()+"&select=blackout_date,reason&order=blackout_date.asc&limit=500&offset="+offset);
+        dates.push(...page);
+        if(page.length<500)break;
+      }
+      return json({dates},200,origin);
+    }
+    if(input.action==="setBlackoutDates"){
+      if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
+      if(typeof input.active!=="boolean")throw new ApiError("Invalid blackout action");
+      return json(await rpc("admin_set_blackout_v2",{p_actor:staff.id,p_start:input.startDate,p_end:input.endDate,p_reason:String(input.reason||""),p_active:input.active}),200,origin);
     }
     if(input.action==="getRosterStaff"){
       if(staff.role!=="ADMIN")throw new ApiError("Admin access required",403);
